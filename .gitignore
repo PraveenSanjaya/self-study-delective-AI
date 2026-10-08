@@ -216,3 +216,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project
+node_modules/
+frontend/dist/
+frontend/test-results/
+playwright-report/
+test-results/
+*.db
+.env.local

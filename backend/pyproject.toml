@@ -1,0 +1,10 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+[tool.ruff]
+line-length = 130
+[tool.ruff.lint]
+select = ["F", "I", "B"]
+ignore = ["B008"]
+[tool.mypy]
+ignore_missing_imports = true
