@@ -219,6 +219,7 @@ __marimo__/
 
 # Project
 node_modules/
+.vite/
 frontend/dist/
 frontend/test-results/
 playwright-report/
