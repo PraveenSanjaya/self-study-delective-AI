@@ -4,6 +4,7 @@ import type {
   DailyAnalytics,
   DailyTarget,
   GoogleStatus,
+  ManagerOverview,
   PlanPreview,
   Preferences,
   ScheduleEntry,
@@ -13,6 +14,7 @@ import type {
   Subject,
   UpcomingReminder,
   User,
+  UserRole,
   WeeklyAnalytics,
 } from "../types/api";
 
@@ -89,6 +91,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
         const field = first.loc?.filter((p) => p !== "body").join(".");
         message = field ? `${field}: ${first.msg}` : first.msg;
       }
+    } else if (errObj?.code === "schedule_overlap" && Array.isArray(errObj.details) && errObj.details.length > 0) {
+      const c = errObj.details[0] as { title?: string; start_at?: string; end_at?: string };
+      if (c?.start_at && c?.end_at) {
+        const sTime = new Date(c.start_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        const eTime = new Date(c.end_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        message = `Overlaps existing "${c.title || "Schedule block"}" (${sTime} – ${eTime}). Delete or clear conflicting blocks, or pick a free time window.`;
+      }
     }
     throw new ApiClientError(
       res.status,
@@ -108,10 +117,15 @@ export const api = {
     setCsrfToken(u.csrf_token);
     return u;
   },
-  register: async (email: string, password: string, display_name: string) => {
+  register: async (
+    email: string,
+    password: string,
+    display_name: string,
+    role: UserRole = "staff"
+  ) => {
     const u = await request<User>("/api/auth/register", {
       method: "POST",
-      body: JSON.stringify({ email, password, display_name }),
+      body: JSON.stringify({ email, password, display_name, role }),
     });
     setCsrfToken(u.csrf_token);
     return u;
@@ -128,6 +142,25 @@ export const api = {
     await request<void>("/api/auth/logout", { method: "POST" });
     setCsrfToken("");
   },
+
+  // Manager Console (RBAC: manager role only)
+  getManagerOverview: () => request<ManagerOverview>("/api/manager/overview"),
+  updateMemberRole: (userId: string, role: UserRole) =>
+    request<{ id: string; email: string; role: UserRole; is_active: boolean }>(
+      `/api/manager/users/${userId}/role`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ role }),
+      }
+    ),
+  updateMemberStatus: (userId: string, is_active: boolean) =>
+    request<{ id: string; email: string; role: UserRole; is_active: boolean }>(
+      `/api/manager/users/${userId}/status`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ is_active }),
+      }
+    ),
 
   // Preferences & Calibration
   getPreferences: () => request<Preferences>("/api/preferences"),
@@ -295,6 +328,41 @@ export const api = {
   connectGoogle: () => request<{ authorization_url: string }>("/api/integrations/google/connect"),
   disconnectGoogle: () =>
     request<void>("/api/integrations/google/disconnect", { method: "POST" }),
+  listGoogleCalendars: () =>
+    request<Array<{ id: string; summary: string; primary: boolean }>>(
+      "/api/integrations/google/calendars"
+    ),
+  selectGoogleCalendar: (calendar_id: string) =>
+    request<{ calendar_id: string }>("/api/integrations/google/calendar", {
+      method: "PUT",
+      body: JSON.stringify({ calendar_id }),
+    }),
+  importGoogleEvents: (days_ahead = 30) =>
+    request<{
+      imported: number;
+      updated: number;
+      deleted: number;
+      skipped_overlaps: number;
+      last_sync_at: string;
+    }>(`/api/integrations/google/import?days_ahead=${days_ahead}`, {
+      method: "POST",
+    }),
+  connectGoogleIcal: (ical_url: string) =>
+    request<{
+      imported: number;
+      updated: number;
+      deleted: number;
+      skipped_overlaps: number;
+      last_sync_at: string;
+    }>("/api/integrations/google/ical", {
+      method: "POST",
+      body: JSON.stringify({ ical_url }),
+    }),
+  exportEntriesToGoogle: (entry_ids: string[]) =>
+    request<{ queued: number; already_synced: number }>("/api/integrations/google/export", {
+      method: "POST",
+      body: JSON.stringify({ entry_ids }),
+    }),
   getGoogleJobs: () => request<BackgroundJob[]>("/api/integrations/google/jobs"),
   getUpcomingReminders: (minutes = 15) =>
     request<UpcomingReminder[]>(`/api/reminders/upcoming?minutes=${minutes}`),
