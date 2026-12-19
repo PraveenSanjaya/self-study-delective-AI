@@ -8,13 +8,14 @@ class FakeGoogle:
     """In-memory stand-in for the Google Calendar API."""
 
     events: dict = {}
+    ical_text: str = ""
     calls: list = []
     fail_next: list = []
     revoked = False
 
     @classmethod
     def reset(cls):
-        cls.events, cls.calls, cls.fail_next, cls.revoked = {}, [], [], False
+        cls.events, cls.ical_text, cls.calls, cls.fail_next, cls.revoked = {}, "", [], [], False
 
     def auth_url(self, state):
         return f"https://accounts.example/auth?state={state}"
@@ -35,6 +36,16 @@ class FakeGoogle:
 
     def list_calendars(self, at):
         return [{"id": "primary", "summary": "Me", "primary": True}, {"id": "study@group", "summary": "Study", "primary": False}]
+
+    def fetch_ical(self, url):
+        self._maybe_fail()
+        FakeGoogle.calls.append("fetch_ical")
+        return FakeGoogle.ical_text
+
+    def list_events(self, at, cal, time_min, time_max):
+        self._maybe_fail()
+        FakeGoogle.calls.append("list_events")
+        return [dict(ev) for ev in FakeGoogle.events.values() if ev.get("calendar", "primary") == cal]
 
     def _maybe_fail(self):
         if FakeGoogle.fail_next:
@@ -241,3 +252,121 @@ def test_reminders_only_when_enabled(user):
     assert user.get("/api/reminders/upcoming").json() == []
     user.put("/api/preferences", {"reminders_enabled": True})
     assert [r["title"] for r in user.get("/api/reminders/upcoming").json()] == ["soon"]
+
+
+def test_inbound_import_update_delete_and_idempotency(user, fake_google):
+    connect(user)
+    fake_google.events["gcal-1"] = {
+        "id": "gcal-1",
+        "calendar": "primary",
+        "status": "confirmed",
+        "summary": "Physics Revision",
+        "description": "Chapters 3 & 4",
+        "start": {"dateTime": "2026-12-16T12:00:00Z"},
+        "end": {"dateTime": "2026-12-16T13:00:00Z"},
+    }
+    fake_google.events["gcal-allday"] = {
+        "id": "gcal-allday",
+        "calendar": "primary",
+        "status": "confirmed",
+        "summary": "Holiday",
+        "start": {"date": "2026-12-16"},
+        "end": {"date": "2026-12-17"},
+    }
+    res1 = user.post("/api/integrations/google/import").json()
+    assert res1["imported"] == 1 and res1["updated"] == 0 and res1["deleted"] == 0
+
+    sched = user.get("/api/schedule?from=2026-12-16T00:00:00Z&to=2026-12-16T23:59:59Z").json()
+    assert len(sched) == 1
+    assert sched[0]["title"] == "Physics Revision"
+    assert sched[0]["notes"] == "Chapters 3 & 4"
+    assert sched[0]["start_at"].startswith("2026-12-16T12:00:00")
+
+    # Idempotent re-sync creates no duplicates
+    res2 = user.post("/api/integrations/google/import").json()
+    assert res2["imported"] == 0 and res2["updated"] == 0
+
+    # Updating Google event updates local schedule entry
+    fake_google.events["gcal-1"]["summary"] = "Physics Practice Exam"
+    fake_google.events["gcal-1"]["end"] = {"dateTime": "2026-12-16T13:30:00Z"}
+    res3 = user.post("/api/integrations/google/import").json()
+    assert res3["updated"] == 1
+    sched = user.get("/api/schedule?from=2026-12-16T00:00:00Z&to=2026-12-16T23:59:59Z").json()
+    assert sched[0]["title"] == "Physics Practice Exam"
+    assert sched[0]["end_at"].startswith("2026-12-16T13:30:00")
+
+    # Cancelling Google event removes local schedule entry
+    fake_google.events["gcal-1"]["status"] = "cancelled"
+    res4 = user.post("/api/integrations/google/import").json()
+    assert res4["deleted"] == 1
+    assert user.get("/api/schedule?from=2026-12-16T00:00:00Z&to=2026-12-16T23:59:59Z").json() == []
+
+
+def test_inbound_import_skips_overlaps(user, fake_google):
+    connect(user)
+    entry(user, start="2026-12-16T14:00:00Z", end="2026-12-16T15:00:00Z", title="Local Block")
+    fake_google.events["gcal-overlap"] = {
+        "id": "gcal-overlap",
+        "calendar": "primary",
+        "status": "confirmed",
+        "summary": "Conflicting Event",
+        "start": {"dateTime": "2026-12-16T14:30:00Z"},
+        "end": {"dateTime": "2026-12-16T15:30:00Z"},
+    }
+    res = user.post("/api/integrations/google/import").json()
+    assert res["imported"] == 0 and res["skipped_overlaps"] == 1
+
+
+def test_google_ical_quick_sync_imports_events_without_oauth(user, fake_google, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app.config import get_settings
+
+    # Works even when OAuth client_id / client_secret are NOT configured!
+    monkeypatch.setattr(get_settings(), "google_client_id", "")
+    monkeypatch.setattr(get_settings(), "google_client_secret", "")
+
+    start = (datetime.now(UTC) + timedelta(hours=2)).replace(minute=0, second=0, microsecond=0)
+    end = start + timedelta(hours=1)
+    fmt = lambda d: d.strftime("%Y%m%dT%H%M%SZ")  # noqa: E731
+    fake_google.ical_text = (
+        "BEGIN:VCALENDAR\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:java-session-1@google.com\r\n"
+        f"DTSTART:{fmt(start)}\r\n"
+        f"DTEND:{fmt(end)}\r\n"
+        "SUMMARY:Java 2nd Session\r\n"
+        "DESCRIPTION:OOP practice\r\n"
+        "STATUS:CONFIRMED\r\n"
+        "END:VEVENT\r\n"
+        "BEGIN:VEVENT\r\n"
+        "UID:holiday@google.com\r\n"
+        "DTSTART;VALUE=DATE:20261225\r\n"
+        "DTEND;VALUE=DATE:20261226\r\n"
+        "SUMMARY:Christmas Day\r\n"
+        "END:VEVENT\r\n"
+        "END:VCALENDAR\r\n"
+    )
+
+    r = user.post(
+        "/api/integrations/google/ical",
+        {"ical_url": "https://calendar.google.com/calendar/ical/test%40gmail.com/private-abc123/basic.ics"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["imported"] == 1
+    st = user.get("/api/integrations/google/status").json()
+    assert st["connected"] is True and st["provider"] == "google_ical"
+
+    # Second pull is idempotent
+    r2 = user.post("/api/integrations/google/import")
+    assert r2.status_code == 200 and r2.json()["imported"] == 0
+
+    # Local schedule entry matches Google Calendar event time & title
+    from_iso = (start - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    to_iso = (end + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    sched = user.get(f"/api/schedule?from={from_iso}&to={to_iso}").json()
+    assert len(sched) == 1 and sched[0]["title"] == "Java 2nd Session" and sched[0]["notes"] == "OOP practice"
+
+    # Rejects invalid / non-https URLs
+    bad = user.post("/api/integrations/google/ical", {"ical_url": "http://localhost:8000/bad.ics"})
+    assert bad.status_code == 422
