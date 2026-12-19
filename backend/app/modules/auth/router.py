@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
@@ -19,6 +20,7 @@ class Credentials(BaseModel):
     email: EmailStr
     password: str = Field(min_length=10, max_length=256)
     display_name: str = Field(default="", max_length=120)
+    role: Literal["staff", "manager"] = "staff"
 
 
 class LoginIn(BaseModel):
@@ -30,6 +32,7 @@ class UserOut(BaseModel):
     id: str
     email: str
     display_name: str
+    role: str
     csrf_token: str
 
 
@@ -56,7 +59,13 @@ def _start_session(db: Session, user: User, response: Response) -> AuthSession:
 
 
 def _out(user: User, session: AuthSession) -> UserOut:
-    return UserOut(id=str(user.id), email=user.email, display_name=user.display_name, csrf_token=session.csrf_token)
+    return UserOut(
+        id=str(user.id),
+        email=user.email,
+        display_name=user.display_name,
+        role=user.role,
+        csrf_token=session.csrf_token,
+    )
 
 
 def _throttle(request: Request, email: str) -> None:
@@ -74,7 +83,12 @@ def register(body: Credentials, request: Request, response: Response, db: Sessio
     email = body.email.lower()
     if db.scalar(select(User).where(User.email == email)):
         raise ApiError(409, "email_taken", "An account with this email already exists")
-    user = User(email=email, password_hash=hash_password(body.password), display_name=body.display_name)
+    user = User(
+        email=email,
+        password_hash=hash_password(body.password),
+        display_name=body.display_name,
+        role=body.role,
+    )
     user.preferences = UserPreferences()
     db.add(user)
     db.commit()
