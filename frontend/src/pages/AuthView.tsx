@@ -1,33 +1,52 @@
 import { FormEvent, useState } from "react";
-import { AlertCircle, Brain, ShieldCheck } from "lucide-react";
+import { AlertCircle, Brain, Shield, ShieldCheck, User as UserIcon } from "lucide-react";
 import { api, ApiClientError } from "../api/client";
-import type { User } from "../types/api";
+import type { User, UserRole } from "../types/api";
 
 interface AuthViewProps {
   onAuthenticated: (user: User) => void;
 }
 
 export function AuthView({ onAuthenticated }: AuthViewProps) {
-  const [mode, setMode] = useState<"login" | "register">("register");
+  const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const [role, setRole] = useState<UserRole>("staff");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  async function doLogin(loginEmail: string, loginPass: string) {
+    setError(null);
+    setBusy(true);
+    try {
+      const user = await api.login(loginEmail.trim(), loginPass);
+      onAuthenticated(user);
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        setError(err.message);
+      } else {
+        setError("Could not reach the backend API. Make sure the backend server is running.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
-    if (mode === "register" && password.length < 10) {
+    if (mode === "login") {
+      await doLogin(email, password);
+      return;
+    }
+    if (password.length < 10) {
       setError("Password must be at least 10 characters.");
       return;
     }
     setBusy(true);
     try {
-      const user =
-        mode === "register"
-          ? await api.register(email.trim(), password, displayName.trim())
-          : await api.login(email.trim(), password);
+      const user = await api.register(email.trim(), password, displayName.trim(), role);
       onAuthenticated(user);
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -49,21 +68,11 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
           </div>
           <div>
             <div className="brand-title">Self-Study Detective AI</div>
-            <div className="brand-sub">Privacy-first focus tracking &amp; study planner</div>
+            <div className="brand-sub">Staff &amp; Manager focus tracking studio</div>
           </div>
         </div>
 
         <div className="tabs">
-          <button
-            type="button"
-            className={`tab-btn ${mode === "register" ? "active" : ""}`}
-            onClick={() => {
-              setMode("register");
-              setError(null);
-            }}
-          >
-            Create Account
-          </button>
           <button
             type="button"
             className={`tab-btn ${mode === "login" ? "active" : ""}`}
@@ -74,6 +83,16 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
           >
             Sign In
           </button>
+          <button
+            type="button"
+            className={`tab-btn ${mode === "register" ? "active" : ""}`}
+            onClick={() => {
+              setMode("register");
+              setError(null);
+            }}
+          >
+            Create Account
+          </button>
         </div>
 
         {error && (
@@ -83,20 +102,84 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
           </div>
         )}
 
+        {mode === "login" && (
+          <div
+            style={{
+              marginBottom: 16,
+              padding: 12,
+              borderRadius: "var(--radius-sm)",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <div
+              style={{
+                fontSize: 12,
+                fontWeight: 600,
+                color: "var(--text-muted)",
+                marginBottom: 8,
+              }}
+            >
+              Quick Role Sign-In
+            </div>
+            <div className="grid-2" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={busy}
+                onClick={() => {
+                  setEmail("manager@studyai.com");
+                  setPassword("manager-pass-2026");
+                  void doLogin("manager@studyai.com", "manager-pass-2026");
+                }}
+              >
+                <Shield size={14} /> Login as Manager
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-study"
+                disabled={busy}
+                onClick={() => {
+                  setEmail("staff@studyai.com");
+                  setPassword("staff-pass-2026");
+                  void doLogin("staff@studyai.com", "staff-pass-2026");
+                }}
+              >
+                <UserIcon size={14} /> Login as Staff
+              </button>
+            </div>
+          </div>
+        )}
+
         <form className="stack" onSubmit={handleSubmit}>
           {mode === "register" && (
-            <div className="field">
-              <label htmlFor="auth-name">Display Name</label>
-              <input
-                id="auth-name"
-                className="input"
-                type="text"
-                placeholder="e.g. Praveen"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                autoComplete="name"
-              />
-            </div>
+            <>
+              <div className="field">
+                <label htmlFor="auth-name">Display Name</label>
+                <input
+                  id="auth-name"
+                  className="input"
+                  type="text"
+                  placeholder="e.g. Praveen"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  autoComplete="name"
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="auth-role">Account Role</label>
+                <select
+                  id="auth-role"
+                  className="select"
+                  value={role}
+                  onChange={(e) => setRole(e.target.value as UserRole)}
+                >
+                  <option value="staff">Staff (Focus Studio, Planner, Analytics)</option>
+                  <option value="manager">Manager (All Staff features + Manager Console)</option>
+                </select>
+              </div>
+            </>
           )}
 
           <div className="field">
@@ -106,7 +189,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
               className="input"
               type="email"
               required
-              placeholder="student@example.com"
+              placeholder="manager@studyai.com or staff@studyai.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               autoComplete="email"
@@ -134,7 +217,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
             {busy
               ? "Please wait..."
               : mode === "register"
-                ? "Create Account & Enter Studio"
+                ? `Create ${role === "manager" ? "Manager" : "Staff"} Account`
                 : "Sign In"}
           </button>
         </form>
