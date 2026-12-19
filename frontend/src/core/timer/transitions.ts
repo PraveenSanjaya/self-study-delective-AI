@@ -66,6 +66,73 @@ export function todayIsoLocal(): string {
   return `${y}-${m}-${d}`;
 }
 
+export function dateToIsoLocal(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function parseHHMMToMinutes(hhmm: string): number {
+  const parts = hhmm.split(":");
+  if (parts.length !== 2) return 0;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (Number.isNaN(h) || Number.isNaN(m)) return 0;
+  return h * 60 + m;
+}
+
+/**
+ * Computes the maximum study target minutes that fit inside [startHHMM, endHHMM]
+ * using the exact same alternating study/break layout as backend generator.py.
+ */
+export function computeAutoTargetMinutes(
+  startHHMM: string,
+  endHHMM: string,
+  blockMinutes: number,
+  shortBreakMinutes: number,
+  longBreakMinutes?: number | null,
+  longBreakEvery?: number | null
+): { windowMinutes: number; targetMinutes: number; breakMinutes: number } {
+  const startM = parseHHMMToMinutes(startHHMM);
+  const endM = parseHHMMToMinutes(endHHMM);
+  const windowMinutes = Math.max(0, endM - startM);
+  const blk = Math.max(5, Math.floor(blockMinutes || 40));
+  const brk = Math.max(0, Math.floor(shortBreakMinutes || 0));
+
+  if (windowMinutes <= 0) {
+    return { windowMinutes: 0, targetMinutes: 0, breakMinutes: 0 };
+  }
+
+  let elapsed = 0;
+  let study = 0;
+  let breaks = 0;
+  let count = 0;
+
+  while (elapsed < windowMinutes) {
+    const remainingWindow = windowMinutes - elapsed;
+    const studyLen = Math.min(blk, remainingWindow);
+    if (studyLen <= 0) break;
+    study += studyLen;
+    elapsed += studyLen;
+    count += 1;
+
+    if (elapsed >= windowMinutes) break;
+
+    const isLong = Boolean(longBreakEvery && longBreakMinutes && count % longBreakEvery === 0);
+    const nextBreak = isLong && longBreakMinutes ? longBreakMinutes : brk;
+    // Only add a break if there is still time left for at least 1 minute of study afterwards
+    if (nextBreak > 0 && elapsed + nextBreak < windowMinutes) {
+      breaks += nextBreak;
+      elapsed += nextBreak;
+    } else if (nextBreak > 0) {
+      break;
+    }
+  }
+
+  return { windowMinutes, targetMinutes: study, breakMinutes: breaks };
+}
+
 export function stateMeta(state: SessionState): { label: string; tone: string } {
   switch (state) {
     case "READY":
