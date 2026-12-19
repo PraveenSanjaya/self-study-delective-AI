@@ -41,3 +41,9 @@ def current_auth(request: Request, db: Session = Depends(get_db)) -> Auth:
 
 def current_user(auth: Auth = Depends(current_auth)) -> User:
     return auth.user
+
+
+def require_manager(user: User = Depends(current_user)) -> User:
+    if user.role != "manager":
+        raise ApiError(403, "manager_required", "Manager role is required to access this resource")
+    return user
