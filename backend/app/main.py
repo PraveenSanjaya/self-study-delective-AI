@@ -12,7 +12,7 @@ from app import errors
 from app.config import get_settings
 from app.db import get_db
 from app.modules.analytics.router import router as analytics_router
-from app.modules.auth import account
+from app.modules.auth import account, manager
 from app.modules.auth.router import router as auth_router
 from app.modules.integrations.router import reminders
 from app.modules.integrations.router import router as integrations_router
@@ -63,7 +63,7 @@ def create_app() -> FastAPI:
         response.headers.setdefault("Cache-Control", "no-store")
         return response
 
-    for r in (auth_router, account.router, planning_router, tracking_router, analytics_router,
+    for r in (auth_router, account.router, manager.router, planning_router, tracking_router, analytics_router,
               integrations_router, reminders):
         app.include_router(r)
 
