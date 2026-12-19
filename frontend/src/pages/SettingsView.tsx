@@ -5,6 +5,7 @@ import {
   Camera,
   CheckCircle2,
   Download,
+  RefreshCw,
   Save,
   Sliders,
   Trash2,
@@ -17,6 +18,7 @@ interface SettingsViewProps {
   calibration: Calibration;
   onPreferencesSaved: (p: Preferences) => void;
   onCalibrationSaved: (c: Calibration) => void;
+  onGoogleSynced?: () => void;
   onAccountDeleted: () => void;
 }
 
@@ -25,11 +27,15 @@ export function SettingsView({
   calibration,
   onPreferencesSaved,
   onCalibrationSaved,
+  onGoogleSynced,
   onAccountDeleted,
 }: SettingsViewProps) {
   const [prefs, setPrefs] = useState<Preferences>(preferences);
   const [cal, setCal] = useState<Calibration>(calibration);
   const [google, setGoogle] = useState<GoogleStatus | null>(null);
+  const [calendars, setCalendars] = useState<Array<{ id: string; summary: string; primary: boolean }>>([]);
+  const [icalUrl, setIcalUrl] = useState("");
+  const [syncingGoogle, setSyncingGoogle] = useState(false);
   const [jobs, setJobs] = useState<BackgroundJob[]>([]);
   const [deletePassword, setDeletePassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -40,10 +46,24 @@ export function SettingsView({
   useEffect(() => setCal(calibration), [calibration]);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const gParam = params.get("google");
+    if (gParam === "connected") {
+      setNotice("Google Calendar connected! Your events will now sync automatically.");
+      window.history.replaceState({}, "", "/");
+    } else if (gParam === "error") {
+      setError(`Google Calendar connection failed (${params.get("reason") || "unknown"}).`);
+      window.history.replaceState({}, "", "/");
+    }
+
     Promise.all([api.getGoogleStatus(), api.getGoogleJobs()])
-      .then(([status, j]) => {
+      .then(async ([status, j]) => {
         setGoogle(status);
         setJobs(j);
+        if (status.connected) {
+          const list = await api.listGoogleCalendars().catch(() => []);
+          setCalendars(list);
+        }
       })
       .catch(() => undefined);
   }, []);
@@ -118,9 +138,69 @@ export function SettingsView({
     try {
       await api.disconnectGoogle();
       setGoogle(await api.getGoogleStatus());
+      setCalendars([]);
       setNotice("Disconnected Google Calendar.");
+      onGoogleSynced?.();
     } catch (err) {
       if (err instanceof ApiClientError) setError(err.message);
+    }
+  }
+
+  async function handleSelectCalendar(calendarId: string) {
+    setError(null);
+    try {
+      await api.selectGoogleCalendar(calendarId);
+      setGoogle(await api.getGoogleStatus());
+      setNotice("Updated synced Google Calendar.");
+    } catch (err) {
+      if (err instanceof ApiClientError) setError(err.message);
+    }
+  }
+
+  async function handleConnectIcal(e: FormEvent) {
+    e.preventDefault();
+    if (!icalUrl.trim()) return;
+    setSyncingGoogle(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.connectGoogleIcal(icalUrl.trim());
+      setGoogle(await api.getGoogleStatus());
+      setIcalUrl("");
+      const parts = [
+        `${res.imported} imported`,
+        `${res.updated} updated`,
+        `${res.deleted} removed`,
+      ];
+      if (res.skipped_overlaps > 0) parts.push(`${res.skipped_overlaps} skipped (overlap)`);
+      setNotice(`Google Calendar connected via iCal! Synced: ${parts.join(", ")}.`);
+      onGoogleSynced?.();
+    } catch (err) {
+      if (err instanceof ApiClientError) setError(err.message);
+    } finally {
+      setSyncingGoogle(false);
+    }
+  }
+
+  async function handleSyncFromGoogle() {
+    setSyncingGoogle(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.importGoogleEvents(14);
+      setGoogle(await api.getGoogleStatus());
+      const parts = [
+        `${res.imported} imported`,
+        `${res.updated} updated`,
+        `${res.deleted} removed`,
+      ];
+      if (res.skipped_overlaps > 0) parts.push(`${res.skipped_overlaps} skipped (overlap)`);
+      setNotice(`Synced from Google Calendar: ${parts.join(", ")}.`);
+      onGoogleSynced?.();
+    } catch (err) {
+      if (err instanceof ApiClientError) setError(err.message);
+    } finally {
+      setSyncingGoogle(false);
     }
   }
 
@@ -427,37 +507,115 @@ export function SettingsView({
               </div>
               <span className={`badge ${google?.connected ? "study" : "neutral"}`}>
                 {google?.connected
-                  ? "Connected"
-                  : google?.configured
-                    ? "Not Connected"
-                    : "Server Unconfigured"}
+                  ? google.provider === "google_ical"
+                    ? "Connected (iCal Auto-Sync)"
+                    : "Connected (OAuth)"
+                  : "Not Connected"}
               </span>
             </div>
-            <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 12px" }}>
-              {google?.configured
-                ? "Export scheduled study blocks directly to your Google Calendar."
-                : "Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and ENCRYPTION_KEY in backend/.env to enable OAuth sync."}
-            </p>
-            <div className="row">
-              {google?.connected ? (
-                <button className="btn btn-danger btn-sm" onClick={handleDisconnectGoogle}>
-                  Disconnect Calendar
-                </button>
-              ) : (
-                <button
-                  className="btn btn-primary btn-sm"
-                  disabled={!google?.configured}
-                  onClick={handleConnectGoogle}
+
+            {google?.connected ? (
+              <>
+                <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 12px" }}>
+                  Auto-sync is active: timed <strong>Events</strong> added to your Google Calendar
+                  are automatically saved into Study Planner &amp; Focus Studio every 60 seconds (or
+                  click Sync Now).
+                </p>
+                {google.provider === "google" && calendars.length > 0 && (
+                  <div className="field" style={{ marginBottom: 12 }}>
+                    <label>Synced Google Calendar</label>
+                    <select
+                      className="select"
+                      value={google.calendar_id || "primary"}
+                      onChange={(e) => handleSelectCalendar(e.target.value)}
+                    >
+                      {calendars.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.summary} {c.primary ? "(Primary)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                <div className="row">
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={syncingGoogle}
+                    onClick={handleSyncFromGoogle}
+                  >
+                    <RefreshCw size={14} /> {syncingGoogle ? "Syncing..." : "Sync from Google Now"}
+                  </button>
+                  <button className="btn btn-danger btn-sm" onClick={handleDisconnectGoogle}>
+                    Disconnect Calendar
+                  </button>
+                  {google.last_sync_at && (
+                    <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      Last synced: {new Date(google.last_sync_at).toLocaleTimeString()}
+                    </span>
+                  )}
+                  {jobs.length > 0 && (
+                    <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      · {jobs.length} recent sync job(s)
+                    </span>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="stack" style={{ gap: 12 }}>
+                <form className="stack" style={{ gap: 8 }} onSubmit={handleConnectIcal}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>
+                    Quick Sync via Secret iCal URL (No Google Cloud setup required)
+                  </div>
+                  <p style={{ fontSize: 12.5, color: "var(--text-muted)", margin: 0 }}>
+                    In Google Calendar → <strong>Settings (⚙️)</strong> →{" "}
+                    <strong>Settings for my calendars</strong> → your calendar →{" "}
+                    <strong>Integrate calendar</strong> → copy{" "}
+                    <strong>Secret address in iCal format</strong> and paste below. (Use Calendar{" "}
+                    <strong>Events</strong> with a start/end time, not Tasks.)
+                  </p>
+                  <div className="row" style={{ gap: 8 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      type="url"
+                      required
+                      placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+                      value={icalUrl}
+                      onChange={(e) => setIcalUrl(e.target.value)}
+                    />
+                    <button
+                      className="btn btn-study btn-sm"
+                      type="submit"
+                      disabled={syncingGoogle || !icalUrl.trim()}
+                    >
+                      <RefreshCw size={14} /> {syncingGoogle ? "Connecting..." : "Connect & Sync"}
+                    </button>
+                  </div>
+                </form>
+
+                <div
+                  style={{
+                    paddingTop: 10,
+                    borderTop: "1px solid var(--border)",
+                  }}
                 >
-                  Connect Google Calendar
-                </button>
-              )}
-              {jobs.length > 0 && (
-                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                  {jobs.length} recent sync job(s)
-                </span>
-              )}
-            </div>
+                  <div className="row-between" style={{ gap: 8 }}>
+                    <span style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
+                      {google?.configured
+                        ? "Or connect full two-way OAuth sync:"
+                        : "Optional OAuth two-way sync: set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET & ENCRYPTION_KEY in backend/.env."}
+                    </span>
+                    <button
+                      className="btn btn-primary btn-sm"
+                      disabled={!google?.configured}
+                      onClick={handleConnectGoogle}
+                    >
+                      Connect OAuth
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="card">
