@@ -6,11 +6,16 @@ already succeeded returns a conflict that we turn into an update.
 """
 import hashlib
 import logging
+import re
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+from app.errors import ApiError
 
 from app.models import (
     BackgroundJobStatus,
@@ -75,7 +80,7 @@ def content_hash(entry: ScheduleEntry, calendar_id: str) -> str:
 # ---- hooks called by the planning module ----
 def on_entry_changed(db: Session, user: User, entry: ScheduleEntry) -> None:
     conn = _connection(db, user.id)
-    if conn is None:
+    if conn is None or conn.provider != "google":
         return
     m = db.scalar(select(ExternalEventMapping).where(
         ExternalEventMapping.connection_id == conn.id, ExternalEventMapping.schedule_entry_id == entry.id))
@@ -90,7 +95,7 @@ def on_entry_changed(db: Session, user: User, entry: ScheduleEntry) -> None:
 
 def on_entry_deleted(db: Session, user: User, entry: ScheduleEntry) -> None:
     conn = _connection(db, user.id)
-    if conn is None:
+    if conn is None or conn.provider != "google":
         return
     m = db.scalar(select(ExternalEventMapping).where(
         ExternalEventMapping.connection_id == conn.id, ExternalEventMapping.schedule_entry_id == entry.id))
@@ -103,7 +108,7 @@ def on_entry_deleted(db: Session, user: User, entry: ScheduleEntry) -> None:
 
 def on_account_delete(db: Session, user: User) -> None:
     conn = _connection(db, user.id)
-    if conn is None:
+    if conn is None or conn.provider != "google":
         return
     try:
         client = g.get_client()
@@ -177,3 +182,263 @@ def sync_mapping_now(db: Session, mapping_id: uuid.UUID) -> str:
         m.sync_status, m.last_error = "failed", str(exc)
         db.commit()
         return "skipped"
+
+
+def _parse_google_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _unescape_ics(val: str) -> str:
+    return (
+        val.replace("\\n", "\n")
+        .replace("\\N", "\n")
+        .replace("\\,", ",")
+        .replace("\\;", ";")
+        .replace("\\\\", "\\")
+    )
+
+
+def _parse_ics_dt(raw_key: str, raw_val: str) -> datetime | None:
+    """Parses RFC 5545 DATE-TIME values (skips all-day VALUE=DATE entries)."""
+    key_upper = raw_key.upper()
+    val = raw_val.strip()
+    if "VALUE=DATE" in key_upper and "DATE-TIME" not in key_upper:
+        return None
+    if len(val) == 8 and val.isdigit():
+        return None  # all-day event (YYYYMMDD)
+    if val.endswith("Z"):
+        try:
+            return datetime.strptime(val, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        except ValueError:
+            return None
+    tz_match = re.search(r"TZID=([^;:]+)", raw_key, flags=re.IGNORECASE)
+    tz: ZoneInfo | object = UTC
+    if tz_match:
+        tz_name = tz_match.group(1).strip().strip('"')
+        try:
+            tz = ZoneInfo(tz_name)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            tz = UTC
+    try:
+        naive = datetime.strptime(val, "%Y%m%dT%H%M%S")
+        return naive.replace(tzinfo=tz).astimezone(UTC)  # type: ignore[arg-type]
+    except ValueError:
+        return None
+
+
+def parse_ical_events(ics_text: str, window_start: datetime, window_end: datetime) -> list[dict]:
+    """Parses VEVENT blocks from an iCalendar (.ics) feed into Google-like event dicts."""
+    unfolded = re.sub(r"\r?\n[ \t]", "", ics_text)
+    events: list[dict] = []
+    current: dict[str, tuple[str, str]] | None = None
+
+    for line in unfolded.splitlines():
+        line = line.strip()
+        if line == "BEGIN:VEVENT":
+            current = {}
+            continue
+        if line == "END:VEVENT":
+            if current is not None:
+                uid = current.get("UID", ("", ""))[1].strip()
+                status = current.get("STATUS", ("", "CONFIRMED"))[1].strip().lower()
+                summary = _unescape_ics(current.get("SUMMARY", ("", ""))[1])
+                description = _unescape_ics(current.get("DESCRIPTION", ("", ""))[1])
+                dtstart_pair = current.get("DTSTART")
+                dtend_pair = current.get("DTEND")
+                start_dt = _parse_ics_dt(*dtstart_pair) if dtstart_pair else None
+                end_dt = _parse_ics_dt(*dtend_pair) if dtend_pair else None
+                if start_dt is not None and end_dt is None:
+                    end_dt = start_dt + timedelta(hours=1)
+                if uid and status == "cancelled":
+                    events.append({"id": uid, "status": "cancelled"})
+                elif uid and start_dt and end_dt and end_dt > start_dt:
+                    if end_dt >= window_start and start_dt <= window_end:
+                        events.append(
+                            {
+                                "id": uid,
+                                "status": "confirmed",
+                                "summary": summary,
+                                "description": description,
+                                "start": {"dateTime": start_dt.isoformat().replace("+00:00", "Z")},
+                                "end": {"dateTime": end_dt.isoformat().replace("+00:00", "Z")},
+                            }
+                        )
+            current = None
+            continue
+        if current is None or ":" not in line:
+            continue
+        raw_key, raw_val = line.split(":", 1)
+        prop_name = raw_key.split(";", 1)[0].upper()
+        if prop_name in ("UID", "SUMMARY", "DESCRIPTION", "DTSTART", "DTEND", "STATUS"):
+            current[prop_name] = (raw_key, raw_val)
+    return events
+
+
+def validate_ical_url(url: str) -> str:
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ApiError(422, "invalid_ical_url", "Provide a valid https:// Google Calendar iCal (.ics) URL")
+    host = parsed.hostname or ""
+    if host in ("localhost", "127.0.0.1", "::1") or host.startswith("10.") or host.startswith("192.168."):
+        raise ApiError(422, "invalid_ical_url", "Local or private network URLs are not allowed")
+    if not (host.endswith("google.com") or cleaned.lower().endswith(".ics")):
+        raise ApiError(
+            422,
+            "invalid_ical_url",
+            "URL must be a Google Calendar iCal feed (https://calendar.google.com/calendar/ical/.../basic.ics)",
+        )
+    return cleaned
+
+
+def _has_overlap(db: Session, user_id, start: datetime, end: datetime, exclude_id: uuid.UUID | None = None) -> bool:
+    q = select(ScheduleEntry).where(
+        ScheduleEntry.user_id == user_id,
+        ScheduleEntry.start_at < end,
+        ScheduleEntry.end_at > start,
+    )
+    return any(e.id != exclude_id for e in db.scalars(q))
+
+
+def import_events_now(db: Session, user: User, days_ahead: int = 30) -> dict:
+    """Pulls timed events from the user's connected Google Calendar (OAuth or iCal URL) into ScheduleEntry rows.
+
+    Idempotent via ExternalEventMapping(connection_id, external_event_id):
+    - New Google events become 'study' ScheduleEntry items at the exact same time.
+    - Updated Google events update their mapped local ScheduleEntry.
+    - Cancelled Google events remove their mapped local ScheduleEntry.
+    - Events that overlap unrelated local schedule blocks are safely skipped.
+    """
+    conn = _connection(db, user.id)
+    if conn is None or conn.status != "connected":
+        raise ApiError(409, "not_connected", "Google Calendar is not connected")
+
+    now = datetime.now(UTC)
+    window_start = now - timedelta(hours=1)
+    window_end = now + timedelta(days=days_ahead)
+    time_min = window_start.isoformat().replace("+00:00", "Z")
+    time_max = window_end.isoformat().replace("+00:00", "Z")
+    client = g.get_client()
+    try:
+        if conn.provider == "google_ical":
+            ics_text = client.fetch_ical(conn.calendar_id)
+            items = parse_ical_events(ics_text, window_start, window_end)
+        else:
+            at = client.access_token(decrypt(conn.encrypted_refresh_token))
+            items = client.list_events(at, conn.calendar_id, time_min, time_max)
+    except g.GoogleAuthError:
+        conn.status, conn.last_error = "revoked", "Access was revoked or expired. Reconnect Google Calendar."
+        db.commit()
+        raise ApiError(409, "reauthorization_required", conn.last_error) from None
+    except g.GoogleNotFound:
+        conn.last_error = "Google Calendar iCal URL returned 404 Not Found. Check your Secret address in iCal format."
+        db.commit()
+        raise ApiError(404, "ical_not_found", conn.last_error) from None
+    except g.GoogleTransientError:
+        raise ApiError(503, "google_unavailable", "Google Calendar is temporarily unavailable") from None
+    except g.GoogleError as exc:
+        conn.last_error = str(exc)
+        db.commit()
+        raise ApiError(502, "google_error", "Failed to read events from Google Calendar") from None
+
+    imported = 0
+    updated = 0
+    deleted = 0
+    skipped_overlaps = 0
+
+    for item in items:
+        ext_id = item.get("id")
+        if not ext_id:
+            continue
+        mapping = db.scalar(
+            select(ExternalEventMapping).where(
+                ExternalEventMapping.connection_id == conn.id,
+                ExternalEventMapping.external_event_id == ext_id,
+            )
+        )
+        if item.get("status") == "cancelled":
+            if mapping is not None:
+                entry = db.get(ScheduleEntry, mapping.schedule_entry_id)
+                if entry is not None:
+                    db.delete(entry)
+                db.delete(mapping)
+                deleted += 1
+            continue
+
+        start_dt = _parse_google_dt((item.get("start") or {}).get("dateTime"))
+        end_dt = _parse_google_dt((item.get("end") or {}).get("dateTime"))
+        if start_dt is None or end_dt is None or end_dt <= start_dt:
+            continue  # ignore all-day or invalid events
+
+        title = ((item.get("summary") or "Google Calendar Study").strip())[:160]
+        notes = ((item.get("description") or "").strip())[:4000]
+
+        if mapping is not None:
+            entry = db.get(ScheduleEntry, mapping.schedule_entry_id)
+            if entry is None:
+                continue
+            changed = (
+                entry.title != title
+                or entry.notes != notes
+                or entry.start_at != start_dt
+                or entry.end_at != end_dt
+            )
+            if changed:
+                if _has_overlap(db, user.id, start_dt, end_dt, exclude_id=entry.id):
+                    skipped_overlaps += 1
+                    continue
+                entry.title = title
+                entry.notes = notes
+                entry.start_at = start_dt
+                entry.end_at = end_dt
+                mapping.content_hash = content_hash(entry, conn.calendar_id)
+                mapping.sync_status = "synced"
+                mapping.synced_at = now
+                updated += 1
+            continue
+
+        if _has_overlap(db, user.id, start_dt, end_dt):
+            skipped_overlaps += 1
+            continue
+
+        entry = ScheduleEntry(
+            user_id=user.id,
+            kind="study",
+            title=title,
+            notes=notes,
+            subject_id=None,
+            start_at=start_dt,
+            end_at=end_dt,
+        )
+        db.add(entry)
+        db.flush()
+        db.add(
+            ExternalEventMapping(
+                user_id=user.id,
+                connection_id=conn.id,
+                schedule_entry_id=entry.id,
+                external_event_id=ext_id,
+                calendar_id=conn.calendar_id,
+                content_hash=content_hash(entry, conn.calendar_id),
+                sync_status="synced",
+                synced_at=now,
+            )
+        )
+        imported += 1
+
+    conn.last_sync_at = now
+    conn.last_error = None
+    db.commit()
+    return {
+        "imported": imported,
+        "updated": updated,
+        "deleted": deleted,
+        "skipped_overlaps": skipped_overlaps,
+        "last_sync_at": now.isoformat(),
+    }
