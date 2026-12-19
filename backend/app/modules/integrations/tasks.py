@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.db import session_factory
-from app.models import BackgroundJobStatus, ExternalEventMapping, UserPreferences
+from app.models import BackgroundJobStatus, CalendarConnection, ExternalEventMapping, User, UserPreferences
 from app.modules.integrations import google as g
 from app.modules.integrations import service
 
@@ -24,6 +24,7 @@ celery_app.conf.update(
     broker_transport_options={"max_retries": 1, "socket_connect_timeout": 2},
     beat_schedule={
         "sweep-pending-calendar-sync": {"task": "app.sweep_pending", "schedule": 300.0},
+        "sync-google-inbound": {"task": "app.sync_google_inbound", "schedule": 120.0},
         "scan-reminders": {"task": "app.scan_reminders", "schedule": 60.0},
     },
 )
@@ -71,6 +72,26 @@ def sweep_pending() -> int:
             sync_mapping.delay(str(m.id))
             n += 1
         return n
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.sync_google_inbound")
+def sync_google_inbound() -> int:
+    """Periodically pulls new/updated Google Calendar events into local schedules for connected users."""
+    db = session_factory()()
+    try:
+        synced_users = 0
+        for conn in db.scalars(select(CalendarConnection).where(CalendarConnection.status == "connected")):
+            user = db.get(User, conn.user_id)
+            if user is None or not user.is_active:
+                continue
+            try:
+                service.import_events_now(db, user)
+                synced_users += 1
+            except Exception as exc:
+                log.warning("inbound google sync failed for user %s: %s", user.id, type(exc).__name__)
+        return synced_users
     finally:
         db.close()
 
