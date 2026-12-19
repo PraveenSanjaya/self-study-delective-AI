@@ -7,6 +7,7 @@ import {
   LogOut,
   Moon,
   Settings,
+  Shield,
   Sun,
   Timer,
 } from "lucide-react";
@@ -15,6 +16,7 @@ import { todayIsoLocal } from "./core/timer/transitions";
 import { AnalyticsView } from "./pages/AnalyticsView";
 import { AuthView } from "./pages/AuthView";
 import { FocusStudio } from "./pages/FocusStudio";
+import { ManagerView } from "./pages/ManagerView";
 import { PlannerView } from "./pages/PlannerView";
 import { SettingsView } from "./pages/SettingsView";
 import type {
@@ -26,7 +28,7 @@ import type {
   User,
 } from "./types/api";
 
-type Tab = "studio" | "planner" | "analytics" | "settings";
+type Tab = "studio" | "planner" | "analytics" | "manager" | "settings";
 
 const DEFAULT_PREFS: Preferences = {
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
@@ -59,12 +61,19 @@ const DEFAULT_CAL: Calibration = {
 export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [tab, setTab] = useState<Tab>("studio");
+  const [tab, setTab] = useState<Tab>(() =>
+    window.location.pathname.includes("settings") ||
+    new URLSearchParams(window.location.search).has("google")
+      ? "settings"
+      : "studio"
+  );
   const [preferences, setPreferences] = useState<Preferences>(DEFAULT_PREFS);
   const [calibration, setCalibration] = useState<Calibration>(DEFAULT_CAL);
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [todayEntries, setTodayEntries] = useState<ScheduleEntry[]>([]);
+  const [upcomingEntries, setUpcomingEntries] = useState<ScheduleEntry[]>([]);
+  const [preselectedEntry, setPreselectedEntry] = useState<ScheduleEntry | null>(null);
   const [reminders, setReminders] = useState<UpcomingReminder[]>([]);
+  const [googleConnected, setGoogleConnected] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
 
   // Sync theme to document root
@@ -78,20 +87,48 @@ export function App() {
   const loadWorkspaceData = useCallback(async () => {
     const today = todayIsoLocal();
     const from = new Date(`${today}T00:00:00`).toISOString();
-    const to = new Date(`${today}T23:59:59`).toISOString();
-    const [p, c, s, sched, rem] = await Promise.all([
+    const future = new Date();
+    future.setDate(future.getDate() + 14);
+    future.setHours(23, 59, 59, 999);
+    const to = future.toISOString();
+    const [p, c, s, sched, rem, gStatus] = await Promise.all([
       api.getPreferences(),
       api.getCalibration(),
       api.listSubjects(),
       api.listSchedule(from, to),
       api.getUpcomingReminders(30),
+      api.getGoogleStatus().catch(() => null),
     ]);
     setPreferences(p);
     setCalibration(c);
     setSubjects(s);
-    setTodayEntries(sched);
+    setUpcomingEntries(sched);
     setReminders(rem);
+    setGoogleConnected(Boolean(gStatus?.connected));
   }, []);
+
+  // Automatically pull new/updated Google Calendar events every 60s when connected
+  useEffect(() => {
+    if (!user || !googleConnected) return;
+    let cancelled = false;
+    const pull = async () => {
+      try {
+        const res = await api.importGoogleEvents(14);
+        if (!cancelled && (res.imported > 0 || res.updated > 0 || res.deleted > 0)) {
+          await loadWorkspaceData();
+          setRefreshKey((k) => k + 1);
+        }
+      } catch {
+        // Non-blocking background poll
+      }
+    };
+    void pull();
+    const id = window.setInterval(pull, 60000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [user, googleConnected, loadWorkspaceData]);
 
   useEffect(() => {
     api
@@ -106,14 +143,18 @@ export function App() {
 
   async function handleAuthenticated(u: User) {
     setUser(u);
+    if (u.role !== "manager" && tab === "manager") {
+      setTab("studio");
+    }
     await loadWorkspaceData();
   }
 
   async function handleLogout() {
     await api.logout().catch(() => undefined);
     setUser(null);
+    setGoogleConnected(false);
     setSubjects([]);
-    setTodayEntries([]);
+    setUpcomingEntries([]);
   }
 
   async function toggleQuickTheme() {
@@ -173,6 +214,14 @@ export function App() {
           >
             <BarChart3 size={17} /> Analytics
           </button>
+          {user.role === "manager" && (
+            <button
+              className={`nav-btn ${tab === "manager" ? "active" : ""}`}
+              onClick={() => setTab("manager")}
+            >
+              <Shield size={17} /> Manager Console
+            </button>
+          )}
           <button
             className={`nav-btn ${tab === "settings" ? "active" : ""}`}
             onClick={() => setTab("settings")}
@@ -185,7 +234,15 @@ export function App() {
           <div className="user-chip">
             <div className="avatar">{initials}</div>
             <div className="user-meta">
-              <div className="user-name">{user.display_name || "Student"}</div>
+              <div className="row" style={{ gap: 6 }}>
+                <div className="user-name">{user.display_name || "User"}</div>
+                <span
+                  className={`badge ${user.role === "manager" ? "pause" : "study"}`}
+                  style={{ padding: "1px 7px", fontSize: 10.5, textTransform: "capitalize" }}
+                >
+                  {user.role}
+                </span>
+              </div>
               <div className="user-email">{user.email}</div>
             </div>
           </div>
@@ -225,7 +282,9 @@ export function App() {
             subjects={subjects}
             preferences={preferences}
             calibration={calibration}
-            todayEntries={todayEntries}
+            upcomingEntries={upcomingEntries}
+            preselectedEntry={preselectedEntry}
+            onClearPreselected={() => setPreselectedEntry(null)}
             onDataChanged={() => {
               setRefreshKey((k) => k + 1);
               void loadWorkspaceData();
@@ -236,20 +295,30 @@ export function App() {
           <PlannerView
             subjects={subjects}
             preferences={preferences}
+            googleConnected={googleConnected}
             onSubjectsChanged={() => void loadWorkspaceData()}
             onScheduleChanged={() => {
               setRefreshKey((k) => k + 1);
               void loadWorkspaceData();
             }}
+            onExecuteInStudio={(entry) => {
+              setPreselectedEntry(entry);
+              setTab("studio");
+            }}
           />
         )}
         {tab === "analytics" && <AnalyticsView refreshKey={refreshKey} />}
+        {tab === "manager" && user.role === "manager" && <ManagerView currentUser={user} />}
         {tab === "settings" && (
           <SettingsView
             preferences={preferences}
             calibration={calibration}
             onPreferencesSaved={(p) => setPreferences(p)}
             onCalibrationSaved={(c) => setCalibration(c)}
+            onGoogleSynced={() => {
+              setRefreshKey((k) => k + 1);
+              void loadWorkspaceData();
+            }}
             onAccountDeleted={() => setUser(null)}
           />
         )}
