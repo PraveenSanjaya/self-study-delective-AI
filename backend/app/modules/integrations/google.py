@@ -1,5 +1,5 @@
 """Thin Google Calendar REST client (httpx). Tokens are never logged; errors carry no token content."""
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -116,6 +116,38 @@ class GoogleClient:
         _raise(r)
         return [{"id": c["id"], "summary": c.get("summary", c["id"]), "primary": bool(c.get("primary"))}
                 for c in r.json().get("items", [])]
+
+    def fetch_ical(self, url: str) -> str:
+        try:
+            r = self.http.get(url, follow_redirects=True)
+        except httpx.HTTPError as exc:
+            raise GoogleTransientError(f"ical fetch failed: {type(exc).__name__}") from exc
+        if r.status_code in (401, 403):
+            raise GoogleAuthError("ical url rejected")
+        if r.status_code == 404:
+            raise GoogleNotFound()
+        if r.status_code >= 500 or r.status_code == 429:
+            raise GoogleTransientError(f"ical {r.status_code}")
+        if r.status_code >= 400:
+            raise GoogleError(f"ical {r.status_code}")
+        return r.text
+
+    def list_events(self, at: str, calendar_id: str, time_min: str, time_max: str) -> list[dict]:
+        cid = quote(calendar_id, safe="")
+        r = self.http.get(
+            f"{API}/calendars/{cid}/events",
+            headers=self._h(at),
+            params={
+                "singleEvents": "true",
+                "orderBy": "startTime",
+                "timeMin": time_min,
+                "timeMax": time_max,
+                "showDeleted": "true",
+                "maxResults": 250,
+            },
+        )
+        _raise(r)
+        return list(r.json().get("items", []))
 
     def insert_event(self, at: str, calendar_id: str, body: dict) -> dict:
         r = self.http.post(f"{API}/calendars/{calendar_id}/events", headers=self._h(at), json=body)
