@@ -1,7 +1,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import BaseModel, Field
@@ -51,8 +51,9 @@ def status(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return {
         "configured": get_settings().google_configured,
         "connected": bool(c and c.status == "connected"),
+        "provider": c.provider if c else None,
         "status": c.status if c else "disconnected",
-        "calendar_id": c.calendar_id if c else None,
+        "calendar_id": c.calendar_id if c and c.provider != "google_ical" else ("iCal Feed" if c else None),
         "last_sync_at": c.last_sync_at.isoformat() if c and c.last_sync_at else None,
         "last_error": c.last_error if c else None,
         "mappings": counts,
@@ -126,14 +127,45 @@ def disconnect(user: User = Depends(current_user), db: Session = Depends(get_db)
     c = _conn(db, user)
     if c is None:
         return
-    try:
-        g.get_client().revoke(decrypt(c.encrypted_refresh_token))
-    except Exception:
-        pass
+    if c.provider == "google" and c.encrypted_refresh_token:
+        try:
+            g.get_client().revoke(decrypt(c.encrypted_refresh_token))
+        except Exception:
+            pass
     # Exported events stay in Google; the app simply stops managing them.
     db.execute(delete(ExternalEventMapping).where(ExternalEventMapping.connection_id == c.id))
     db.delete(c)
     db.commit()
+
+
+class IcalConnectIn(BaseModel):
+    ical_url: str = Field(min_length=12, max_length=2000)
+
+
+@router.post("/ical")
+def connect_ical(body: IcalConnectIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Connects a Google Calendar Secret iCal (.ics) URL with zero OAuth setup and immediately imports events."""
+    url = service.validate_ical_url(body.ical_url)
+    c = _conn(db, user)
+    if c is None:
+        c = CalendarConnection(
+            user_id=user.id,
+            provider="google_ical",
+            encrypted_refresh_token="",
+            calendar_id=url,
+            status="connected",
+        )
+        db.add(c)
+    else:
+        db.execute(delete(ExternalEventMapping).where(ExternalEventMapping.connection_id == c.id))
+        c.provider = "google_ical"
+        c.encrypted_refresh_token = ""
+        c.calendar_id = url
+        c.status = "connected"
+        c.last_error = None
+        c.connected_at = datetime.now(UTC)
+    db.commit()
+    return service.import_events_now(db, user, days_ahead=30)
 
 
 @router.get("/calendars")
@@ -141,6 +173,8 @@ def calendars(user: User = Depends(current_user), db: Session = Depends(get_db))
     c = _conn(db, user)
     if c is None or c.status != "connected":
         raise ApiError(409, "not_connected", "Google Calendar is not connected")
+    if c.provider != "google":
+        return []
     try:
         client = g.get_client()
         return client.list_calendars(client.access_token(decrypt(c.encrypted_refresh_token)))
@@ -173,8 +207,8 @@ class ExportIn(BaseModel):
 @router.post("/export", status_code=202)
 def export_entries(body: ExportIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     c = _conn(db, user)
-    if c is None or c.status != "connected":
-        raise ApiError(409, "not_connected", "Google Calendar is not connected")
+    if c is None or c.status != "connected" or c.provider != "google":
+        raise ApiError(409, "not_connected", "Google Calendar OAuth is not connected")
     entries = list(db.scalars(select(ScheduleEntry).where(ScheduleEntry.user_id == user.id,
                                                           ScheduleEntry.id.in_(body.entry_ids))))
     if len(entries) != len(set(body.entry_ids)):
@@ -197,6 +231,16 @@ def export_entries(body: ExportIn, user: User = Depends(current_user), db: Sessi
     for m in queued:
         service._enqueue(db, m)
     return {"queued": len(queued), "already_synced": len(entries) - len(queued)}
+
+
+@router.post("/import")
+def import_from_google(
+    days_ahead: int = Query(default=30, ge=1, le=90),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """Pulls timed events from the user's connected Google Calendar into their local schedule."""
+    return service.import_events_now(db, user, days_ahead=days_ahead)
 
 
 @router.post("/retry", status_code=202)
