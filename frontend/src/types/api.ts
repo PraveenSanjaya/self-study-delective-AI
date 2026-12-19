@@ -1,8 +1,34 @@
+export type UserRole = "staff" | "manager";
+
 export interface User {
   id: string;
   email: string;
   display_name: string;
+  role: UserRole;
   csrf_token: string;
+}
+
+export interface ManagerMember {
+  id: string;
+  email: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  total_sessions: number;
+  total_study_seconds: number;
+  active_state: string | null;
+  created_at: string;
+}
+
+export interface ManagerOverview {
+  summary: {
+    total_members: number;
+    managers_count: number;
+    staff_count: number;
+    active_sessions_now: number;
+    total_study_seconds: number;
+  };
+  members: ManagerMember[];
 }
 
 export interface Preferences {
@@ -209,6 +235,7 @@ export interface WeeklyAnalytics {
 export interface GoogleStatus {
   configured: boolean;
   connected: boolean;
+  provider?: string | null;
   status: string;
   calendar_id: string | null;
   last_sync_at: string | null;
